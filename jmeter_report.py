@@ -45,7 +45,13 @@ Notes
 #   REPORT_TEMPLATE ............... Markdown skeleton filled by the renderer
 #   CHART_ORDER ................... JMeter dashboard chart order
 #   DEFAULT_* / ANOMALY_* ......... report defaults and detection thresholds
-#   PYOD_* ........................ chart-only ECOD color/limits
+#   ANOMALY_DOT_* ................. red-dot color/size
+#
+# TIMING
+#   TIMINGS / CHART_TIMINGS / DUCKDB_TIME   console timing accumulators
+#   _timed ........................ context manager for a named layer
+#   _TimedConnection .............. proxies DuckDB execute time
+#   _print_timings ................ console timing summary
 #
 # 1. SQL HELPERS
 #   _qident ....................... quote a SQL identifier
@@ -91,7 +97,7 @@ Notes
 #   _bar_chart .................... simple bar chart
 #   _grouped_bar_chart ............ grouped bars (response distribution)
 #   _versus_request_df ............ JMeter Vs-Request 1 s end-time aggregation
-#   _severity_color / _severity_marker   anomaly palette and shapes
+#   _severity_color ............... severity palette for bands/callouts
 #   _local_dt ..................... epoch ms -> local naive datetime
 #   _mark_anomaly_legend .......... severity legend proxies
 #   _annotate_highlight ........... callout box for a finding
@@ -99,8 +105,7 @@ Notes
 #   _series_highlights ............ whole-run series emphasis (percentile curve)
 #   _high_x_highlights ............ high-load / high-thread region
 #   _tail_highlights / _category_highlights   histogram tail / bar highlight
-#   _pyod_features / _pyod_anomaly_indices   ECOD feature matrix + anomaly flags
-#   _draw_pyod_line / _draw_pyod_xy   red-dot PyOD overlays (chart-only)
+#   _draw_anomaly_dot ............. red dot for a DuckDB anomaly point
 #
 # 5. CHART BUILDERS - one per dashboard chart, plus the driver
 #   chart_response_time_over_time
@@ -177,8 +182,9 @@ from __future__ import annotations
 import argparse
 import re
 import sys
-import warnings
+import time
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -192,14 +198,6 @@ matplotlib.use("Agg")
 import matplotlib.dates as mdates  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
 
-try:  # chart-only detector; the Markdown generator does not depend on PyOD
-    from pyod.models.ecod import ECOD
-
-    PYOD_AVAILABLE = True
-except Exception:  # optional dependency
-    ECOD = None
-    PYOD_AVAILABLE = False
-
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -208,6 +206,77 @@ DEFAULT_TABLE = "jmeter_samples"
 DEFAULT_GRANULARITY_MS = 60_000
 VERSUS_REQUEST_GRANULARITY_MS = 1_000
 LOCAL_TZ = datetime.now().astimezone().tzinfo
+
+# --- Console timing ----------------------------------------------------------
+TIMINGS: list[tuple[str, float]] = []
+CHART_TIMINGS: list[tuple[str, float]] = []
+DUCKDB_TIME = {"seconds": 0.0}
+
+
+@contextmanager
+def _timed(label: str):
+    start = time.perf_counter()
+    try:
+        yield
+    finally:
+        TIMINGS.append((label, time.perf_counter() - start))
+
+
+class _TimedConnection:
+    """Proxy that accumulates time spent in DuckDB execute calls."""
+
+    def __init__(self, con):
+        self._con = con
+
+    def execute(self, query, *args, **kwargs):
+        start = time.perf_counter()
+        try:
+            return self._con.execute(query, *args, **kwargs)
+        finally:
+            DUCKDB_TIME["seconds"] += time.perf_counter() - start
+
+    def close(self):
+        return self._con.close()
+
+    def __getattr__(self, name):
+        return getattr(self._con, name)
+
+
+def _print_timings(total: float) -> None:
+    if not TIMINGS and not CHART_TIMINGS:
+        return
+    print("\n===== TIMING =====")
+    width = 38
+
+    def pct(seconds):
+        return (seconds / total * 100.0) if total > 0 else 0.0
+
+    for label, seconds in TIMINGS:
+        print(
+            f"  {label:<{width}} {seconds:>9.3f} s  {pct(seconds):>5.1f}%"
+        )
+    duck = DUCKDB_TIME["seconds"]
+    if duck:
+        print(
+            f"  {'DuckDB execute time':<{width}} {duck:>9.3f} s  "
+            f"{pct(duck):>5.1f}%"
+        )
+    print(
+        f"  {'TOTAL command':<{width}} {total:>9.3f} s  100.0%"
+    )
+    if CHART_TIMINGS:
+        print("\n  Chart times (query + render):")
+        for title, seconds in sorted(
+            CHART_TIMINGS, key=lambda item: -item[1]
+        ):
+            print(
+                f"    {title:<{width - 2}} {seconds:>9.3f} s  "
+                f"{pct(seconds):>5.1f}%"
+            )
+    print(
+        "  (Layers overlap; DuckDB execute time overlaps ingest/"
+        "statistics/chart queries.)"
+    )
 
 # --- Markdown anomaly report ------------------------------------------------
 DEFAULT_SAMPLE_ROWS = 200_000
@@ -285,16 +354,14 @@ CHART_ORDER = [
 
 SEVERITY_RANK = {"High": 0, "Medium": 1, "Low": 2}
 SEVERITY_COLORS = {"High": "#dc3c3d", "Medium": "#f18a59", "Low": "#fbb315"}
-SEVERITY_MARKERS = {"High": "X", "Medium": "^", "Low": "s"}
 SEVERITY_ALPHA = 0.12
 HIGHLIGHT_MAX_ANNOTATIONS = 4
 HIGHLIGHT_MAX_WINDOWS = 6
 
-# Chart-only PyOD overlay (ECOD). The Markdown generator stays independent.
-PYOD_COLOR = "#ff0000"
-PYOD_MIN_POINTS = 8
-PYOD_MAX_POINTS = 5
-_PYOD_ENABLED = True
+# Red dots marking DuckDB-detected anomalies on charts.
+ANOMALY_DOT_COLOR = "#ff0000"
+ANOMALY_DOT_SIZE = 46
+_ANOMALY_ONLY = False
 
 
 # canonical name -> accepted normalised column names
@@ -612,44 +679,50 @@ def ingest(jtl_path, db_path, parquet_path, table: str = DEFAULT_TABLE) -> dict:
     parquet_path.parent.mkdir(parents=True, exist_ok=True)
 
     source_sql = _source_sql(files)
-    con = duckdb.connect(str(db_path))
+    con = _TimedConnection(duckdb.connect(str(db_path)))
     try:
-        actual_columns = _describe_columns(con, source_sql)
-        normalised_sql = _build_normalised_sql(source_sql, actual_columns)
-        con.execute(f"CREATE OR REPLACE TABLE {table} AS {normalised_sql}")
+        with _timed("Ingest: JTL read + normalise"):
+            actual_columns = _describe_columns(con, source_sql)
+            normalised_sql = _build_normalised_sql(source_sql, actual_columns)
+            con.execute(f"CREATE OR REPLACE TABLE {table} AS {normalised_sql}")
 
-        controller_rows = con.execute(
-            f"SELECT COUNT(*) FROM {table} WHERE is_controller"
-        ).fetchone()[0]
-        if controller_rows == 0:
-            _mark_top_level_controllers(con, table)
+        with _timed("Ingest: controller/timestamp fixes"):
+            controller_rows = con.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE is_controller"
+            ).fetchone()[0]
+            if controller_rows == 0:
+                _mark_top_level_controllers(con, table)
 
-        scaled = _normalise_timestamp_units(con, table)
+            scaled = _normalise_timestamp_units(con, table)
 
-        rows = con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-        controllers = con.execute(
-            f"SELECT COUNT(*) FROM {table} WHERE is_controller"
-        ).fetchone()[0]
-        requests = rows - controllers
+            rows = con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            controllers = con.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE is_controller"
+            ).fetchone()[0]
+            requests = rows - controllers
 
-        _create_views(con, table)
+        with _timed("Ingest: views"):
+            _create_views(con, table)
 
-        con.execute(
-            f"COPY {table} TO {_qstr(parquet_path.resolve().as_posix())} "
-            "(FORMAT PARQUET, COMPRESSION ZSTD)"
-        )
-        con.execute(
-            f"""
-            CREATE OR REPLACE TABLE jmeter_metadata AS
-            SELECT
-                {_qstr(', '.join(Path(f).name for f in files))} AS source,
-                {rows} AS rows,
-                {controllers} AS controller_rows,
-                {requests} AS request_rows,
-                {_qstr(scaled or "already milliseconds")} AS timestamp_scaling,
-                current_timestamp AS ingested_at
-            """
-        )
+        with _timed("Ingest: Parquet write"):
+            con.execute(
+                f"COPY {table} TO {_qstr(parquet_path.resolve().as_posix())} "
+                "(FORMAT PARQUET, COMPRESSION ZSTD)"
+            )
+
+        with _timed("Ingest: metadata"):
+            con.execute(
+                f"""
+                CREATE OR REPLACE TABLE jmeter_metadata AS
+                SELECT
+                    {_qstr(', '.join(Path(f).name for f in files))} AS source,
+                    {rows} AS rows,
+                    {controllers} AS controller_rows,
+                    {requests} AS request_rows,
+                    {_qstr(scaled or "already milliseconds")} AS timestamp_scaling,
+                    current_timestamp AS ingested_at
+                """
+            )
         return {
             "rows": rows,
             "controllers": controllers,
@@ -770,12 +843,13 @@ def build_statistics(con, out_dir=None, include_sub_samples: bool = False,
                      write_files: bool = True, verbose: bool = True):
     """Build the JMeter statistics table and (optionally) export CSV + Parquet."""
     relation = "jmeter_samples" if include_sub_samples else "jmeter_transactions"
-    con.execute(
-        f"CREATE OR REPLACE TABLE jmeter_statistics AS {_statistics_sql(relation)}"
-    )
+    with _timed("Statistics: query"):
+        con.execute(
+            f"CREATE OR REPLACE TABLE jmeter_statistics AS {_statistics_sql(relation)}"
+        )
 
-    order = "ORDER BY CASE WHEN label = 'TOTAL' THEN 1 ELSE 0 END, label"
-    df = con.execute(f"SELECT * FROM jmeter_statistics {order}").df()
+        order = "ORDER BY CASE WHEN label = 'TOTAL' THEN 1 ELSE 0 END, label"
+        df = con.execute(f"SELECT * FROM jmeter_statistics {order}").df()
 
     if write_files:
         if out_dir is None:
@@ -784,16 +858,17 @@ def build_statistics(con, out_dir=None, include_sub_samples: bool = False,
         out_dir.mkdir(parents=True, exist_ok=True)
         parquet_path = out_dir / "statistics.parquet"
         csv_path = out_dir / "statistics.csv"
-        con.execute(
-            f"COPY (SELECT * FROM jmeter_statistics {order}) "
-            f"TO {_qstr(parquet_path.resolve().as_posix())} "
-            "(FORMAT PARQUET, COMPRESSION ZSTD)"
-        )
-        con.execute(
-            f"COPY (SELECT * FROM jmeter_statistics {order}) "
-            f"TO {_qstr(csv_path.resolve().as_posix())} "
-            "(FORMAT CSV, HEADER, DELIMITER ',')"
-        )
+        with _timed("Statistics: export"):
+            con.execute(
+                f"COPY (SELECT * FROM jmeter_statistics {order}) "
+                f"TO {_qstr(parquet_path.resolve().as_posix())} "
+                "(FORMAT PARQUET, COMPRESSION ZSTD)"
+            )
+            con.execute(
+                f"COPY (SELECT * FROM jmeter_statistics {order}) "
+                f"TO {_qstr(csv_path.resolve().as_posix())} "
+                "(FORMAT CSV, HEADER, DELIMITER ',')"
+            )
         if verbose:
             print("\n===== JMETER STATISTICS =====")
             print(df.to_string(index=False))
@@ -826,10 +901,6 @@ def _localise(df: pd.DataFrame, column: str = "time") -> pd.DataFrame:
 
 def _severity_color(severity: str) -> str:
     return SEVERITY_COLORS.get(severity, "#6b6b6b")
-
-
-def _severity_marker(severity: str) -> str:
-    return SEVERITY_MARKERS.get(severity, "o")
 
 
 def _local_dt(ms):
@@ -958,6 +1029,7 @@ def _time_highlights(ax, df, x, y, series, findings, date_axis=True,
 
     severities = set()
     annotations = 0
+    dot_labelled = False
     for finding, target in resolved:
         severities.add(finding.severity)
         color = _severity_color(finding.severity)
@@ -1013,10 +1085,11 @@ def _time_highlights(ax, df, x, y, series, findings, date_axis=True,
             "dip", "decrease"
         ) else subset[y].idxmax()
         px, py = subset.loc[peak, x], subset.loc[peak, y]
-        ax.scatter(
-            [px], [py], s=95, marker=_severity_marker(finding.severity),
-            color=color, edgecolors="white", linewidths=1.2, zorder=5,
+        _draw_anomaly_dot(
+            ax, px, py,
+            label=None if dot_labelled else "DuckDB anomaly",
         )
+        dot_labelled = True
         if annotations < HIGHLIGHT_MAX_ANNOTATIONS:
             change = (
                 _signed_pct(finding.change_pct)
@@ -1074,6 +1147,7 @@ def _series_highlights(ax, df, x, y, series, findings, point_x=None):
 
     severities = set()
     annotations = 0
+    dot_labelled = False
     for finding in ordered:
         scope = str(finding.scope)
         subset = df[df[series].astype(str) == scope] if series else df
@@ -1092,12 +1166,11 @@ def _series_highlights(ax, df, x, y, series, findings, point_x=None):
             point = subset[subset[x] == point_x]
             if not point.empty:
                 px, py = point[x].iloc[0], point[y].iloc[0]
-                ax.scatter(
-                    [px], [py], s=110,
-                    marker=_severity_marker(finding.severity),
-                    color=color, edgecolors="white", linewidths=1.2,
-                    zorder=5,
+                _draw_anomaly_dot(
+                    ax, px, py,
+                    label=None if dot_labelled else "DuckDB anomaly",
                 )
+                dot_labelled = True
                 if annotations < HIGHLIGHT_MAX_ANNOTATIONS:
                     ymin, ymax = ax.get_ylim()
                     near_top = py >= ymin + (ymax - ymin) * 0.80
@@ -1138,10 +1211,7 @@ def _high_x_highlights(ax, df, x, y, findings, region_label):
     if not high.empty:
         peak = high[y].idxmax()
         px, py = high.loc[peak, x], high.loc[peak, y]
-        ax.scatter(
-            [px], [py], s=95, marker=_severity_marker(highest.severity),
-            color=color, edgecolors="white", linewidths=1.2, zorder=5,
-        )
+        _draw_anomaly_dot(ax, px, py, label="DuckDB anomaly")
         ax.hlines(
             highest.baseline, minimum, cutoff, colors="#666666",
             linewidth=0.8, alpha=0.55, zorder=2,
@@ -1206,10 +1276,8 @@ def _category_highlights(ax, categories, findings):
             ax.patches[index].set_edgecolor(color)
             ax.patches[index].set_linewidth(2.5)
             height = ax.patches[index].get_height()
-            ax.scatter(
-                [index], [height], s=95,
-                marker=_severity_marker(highest.severity),
-                color=color, edgecolors="white", linewidths=1.2, zorder=5,
+            _draw_anomaly_dot(
+                ax, index, height, label="DuckDB anomaly"
             )
             _annotate_highlight(
                 ax, index, height,
@@ -1219,93 +1287,17 @@ def _category_highlights(ax, categories, findings):
     _mark_anomaly_legend(ax, {item.severity for item in findings})
 
 
-def _pyod_features(values, x=None, temporal=True):
-    y = np.asarray(values, dtype=float)
-    if temporal:
-        diff = np.diff(y, prepend=y[0])
-        series = pd.Series(y)
-        mean = series.rolling(3, min_periods=1).mean().to_numpy()
-        spread = (
-            series.rolling(3, min_periods=1).std().fillna(0).to_numpy()
-        )
-        return np.column_stack([y, diff, mean, spread])
-    if x is None:
-        return y.reshape(-1, 1)
-    return np.column_stack([np.asarray(x, dtype=float), y])
-
-
-def _pyod_anomaly_indices(features):
-    """Return indices flagged by PyOD ECOD, capped per series."""
-    if not PYOD_AVAILABLE or not _PYOD_ENABLED:
-        return np.array([], dtype=int)
-    matrix = np.asarray(features, dtype=float)
-    if matrix.ndim == 1:
-        matrix = matrix.reshape(-1, 1)
-    if len(matrix) < PYOD_MIN_POINTS:
-        return np.array([], dtype=int)
-    if not np.isfinite(matrix).all():
-        return np.array([], dtype=int)
-    if np.all(np.nanstd(matrix, axis=0) < 1e-12):
-        return np.array([], dtype=int)
-    contamination = max(0.02, min(0.10, 1.5 / len(matrix)))
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            model = ECOD(contamination=contamination)
-            model.fit(matrix)
-            scores = model.decision_function(matrix)
-            flagged = np.flatnonzero(model.labels_ == 1)
-    except Exception:
-        return np.array([], dtype=int)
-    if len(flagged) > PYOD_MAX_POINTS:
-        flagged = flagged[np.argsort(scores[flagged])[-PYOD_MAX_POINTS:]]
-    return np.asarray(sorted(flagged), dtype=int)
-
-
-def _draw_pyod_line(ax, df, x, y, series):
-    if not _PYOD_ENABLED or not PYOD_AVAILABLE:
-        return
-    groups = df.groupby(series, sort=True) if series else [(None, df)]
-    labelled = False
-    for _, group in groups:
-        group = group.sort_values(x)
-        values = pd.to_numeric(group[y], errors="coerce").to_numpy()
-        indices = _pyod_anomaly_indices(_pyod_features(values))
-        if len(indices) == 0:
-            continue
-        ax.scatter(
-            group[x].iloc[indices], group[y].iloc[indices],
-            s=30, color=PYOD_COLOR, edgecolors="white", linewidths=0.6,
-            label=None if labelled else "PyOD anomaly", zorder=8,
-        )
-        labelled = True
-
-
-def _draw_pyod_xy(ax, df, x, y, series):
-    if not _PYOD_ENABLED or not PYOD_AVAILABLE:
-        return
-    groups = df.groupby(series, sort=True) if series else [(None, df)]
-    labelled = False
-    for _, group in groups:
-        xv = pd.to_numeric(group[x], errors="coerce").to_numpy()
-        yv = pd.to_numeric(group[y], errors="coerce").to_numpy()
-        mask = np.isfinite(xv) & np.isfinite(yv)
-        if mask.sum() < PYOD_MIN_POINTS:
-            continue
-        indices = _pyod_anomaly_indices(
-            _pyod_features(yv[mask], x=xv[mask], temporal=False)
-        )
-        if len(indices) == 0:
-            continue
-        ax.scatter(
-            xv[mask][indices], yv[mask][indices],
-            s=44, color=PYOD_COLOR, edgecolors="white", linewidths=0.7,
-            label=None if labelled else "PyOD anomaly", zorder=8,
-        )
-        labelled = True
+def _draw_anomaly_dot(ax, x, y, label=None):
+    """Red dot for a DuckDB-detected anomaly point."""
+    ax.scatter(
+        [x], [y], s=ANOMALY_DOT_SIZE, color=ANOMALY_DOT_COLOR,
+        edgecolors="white", linewidths=0.8, zorder=8, label=label,
+    )
 
 
 def _finish(fig, ax, title, xlabel, ylabel, out_path, legend_title=None):
+    if _ANOMALY_ONLY:
+        title = f"{title} (anomalies only)"
     ax.set_title(title)
     ax.set_xlabel(xlabel)
     ax.set_ylabel(ylabel)
@@ -1343,11 +1335,24 @@ def _line_chart(
     series_map=None,
     highlight_point_x=None,
     highlight_region_label="High-load region",
-    pyod_mode="temporal",
 ):
     if df.empty:
         print(f"  skip {Path(out_path).name}: no data")
         return None
+    if _ANOMALY_ONLY and series and highlights:
+        names = set(df[series].astype(str))
+        scopes = {
+            str(finding.scope)
+            for finding in highlights
+            if str(finding.scope) in names
+        }
+        if scopes:
+            df = df[df[series].astype(str).isin(scopes)].copy()
+            if df.empty:
+                print(
+                    f"  skip {Path(out_path).name}: no anomaly labels"
+                )
+                return None
     if date_axis:
         df = _localise(df, x)
     fig, ax = plt.subplots(figsize=(16, 7))
@@ -1374,10 +1379,6 @@ def _line_chart(
             _high_x_highlights(
                 ax, df, x, y, highlights, highlight_region_label
             )
-    if pyod_mode == "temporal":
-        _draw_pyod_line(ax, df, x, y, series)
-    elif pyod_mode == "xy":
-        _draw_pyod_xy(ax, df, x, y, series)
     if date_axis:
         ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M:%S"))
         ax.tick_params(axis="x", rotation=45)
@@ -1400,7 +1401,6 @@ def _scatter_chart(
         _high_x_highlights(
             ax, df, x, y, highlights, "High request-rate region"
         )
-    _draw_pyod_xy(ax, df, x, y, series)
     return _finish(
         fig, ax, title, xlabel, ylabel, out_path, legend_title=legend_title
     )
@@ -1850,7 +1850,6 @@ def chart_response_time_percentiles(con, out_dir, granularity, relation,
         Path(out_dir) / "response_time_percentiles.png", "Transaction",
         date_axis=False, highlights=highlights,
         highlight_mode="series", highlight_point_x=95,
-        pyod_mode="off",
     )
 
 
@@ -1894,7 +1893,6 @@ def chart_time_vs_threads(con, out_dir, granularity, relation,
         Path(out_dir) / "time_vs_threads.png", "Transaction",
         date_axis=False, marker=True, highlights=highlights,
         highlight_mode="high_x", highlight_region_label="High-thread region",
-        pyod_mode="xy",
     )
 
 
@@ -1972,27 +1970,28 @@ CHART_BUILDERS = [
 
 def generate_charts(con, out_dir, granularity=DEFAULT_GRANULARITY_MS,
                     include_sub_samples: bool = False, highlights=None,
-                    pyod: bool = True):
-    """Render every supported chart. Returns the list of produced PNG paths.
+                    anomaly_only: bool = False):
+    """Render charts from DuckDB findings.
 
     ``highlights`` is an optional mapping of chart title -> list[Finding].
-    ``pyod`` toggles the chart-only red-dot detector (ECOD).
+    With ``anomaly_only``, charts with no findings are skipped and per-label
+    charts keep only labels that have findings.
     """
-    global _PYOD_ENABLED
+    global _ANOMALY_ONLY
+    previous_anomaly_only = _ANOMALY_ONLY
+    _ANOMALY_ONLY = bool(anomaly_only)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     relation = "jmeter_samples" if include_sub_samples else "jmeter_transactions"
-    previous_pyod = _PYOD_ENABLED
-    _PYOD_ENABLED = bool(pyod)
-    if pyod and not PYOD_AVAILABLE:
-        print(
-            "  PyOD is not installed; chart red-dot detection skipped.",
-            file=sys.stderr,
-        )
     produced = []
+    charts_start = time.perf_counter()
     try:
         for name, title, builder in CHART_BUILDERS:
             chart_highlights = (highlights or {}).get(title, [])
+            if anomaly_only and not chart_highlights:
+                print(f"  skip {name}: no anomalies")
+                continue
+            chart_start = time.perf_counter()
             try:
                 path = builder(
                     con, out_dir, granularity, relation,
@@ -2003,9 +2002,16 @@ def generate_charts(con, out_dir, granularity=DEFAULT_GRANULARITY_MS,
                     print(f"  wrote {path}")
             except Exception as exc:  # one bad chart must not abort all
                 print(f"  FAILED {name}: {exc}", file=sys.stderr)
+            finally:
+                CHART_TIMINGS.append(
+                    (title, time.perf_counter() - chart_start)
+                )
+        TIMINGS.append(
+            ("Charts: total", time.perf_counter() - charts_start)
+        )
+        return produced
     finally:
-        _PYOD_ENABLED = previous_pyod
-    return produced
+        _ANOMALY_ONLY = previous_anomaly_only
 
 
 # ---------------------------------------------------------------------------
@@ -4044,19 +4050,23 @@ def generate_markdown(con, out_path, granularity: int = DEFAULT_GRANULARITY_MS,
         raise ValueError("top_n must be positive")
 
     if data is None:
-        data = _collect_report_data(
-            con, granularity, include_sub_samples, sample_rows,
-            jmx_path=jmx_path,
-        )
+        with _timed("Data collection (DuckDB)"):
+            data = _collect_report_data(
+                con, granularity, include_sub_samples, sample_rows,
+                jmx_path=jmx_path,
+            )
     if generated is not None:
         data.generated = generated
     if findings is None:
-        findings = _detect_findings(data)
-    text = _render_report(data, findings, top_n)
+        with _timed("Anomaly detection"):
+            findings = _detect_findings(data)
+    with _timed("Markdown: render"):
+        text = _render_report(data, findings, top_n)
 
     out_path = Path(out_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(text, encoding="utf-8")
+    with _timed("Markdown: write"):
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(text, encoding="utf-8")
     print("\n===== MARKDOWN REPORT =====")
     print(f"  findings: {len(findings)}")
     print(f"  wrote {out_path}")
@@ -4152,13 +4162,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-highlight-anomalies",
         dest="highlight_anomalies",
         action="store_false",
-        help="Render charts without anomaly overlays (also disables PyOD red dots).",
+        help="Render charts without anomaly overlays or red dots.",
     )
     parser.add_argument(
-        "--no-pyod",
-        dest="pyod",
-        action="store_false",
-        help="Disable PyOD red-dot anomaly markers while keeping other overlays.",
+        "--anomaly-only",
+        action="store_true",
+        help=(
+            "Render only charts with findings, and only anomalous labels "
+            "on per-label charts."
+        ),
     )
     return parser
 
@@ -4177,12 +4189,24 @@ def main(argv=None) -> int:
     if args.top_n <= 0:
         print("ERROR: --top-n must be positive.", file=sys.stderr)
         return 1
+    if args.anomaly_only and not args.highlight_anomalies:
+        print(
+            "ERROR: --anomaly-only cannot be combined with "
+            "--no-highlight-anomalies.",
+            file=sys.stderr,
+        )
+        return 1
     if args.command in ("stats", "charts", "report") and not Path(args.db).exists():
         print(
             f"ERROR: database not found: {args.db}. Run `ingest` first.",
             file=sys.stderr,
         )
         return 1
+
+    TIMINGS.clear()
+    CHART_TIMINGS.clear()
+    DUCKDB_TIME["seconds"] = 0.0
+    command_start = time.perf_counter()
 
     try:
         jmx_path = None
@@ -4202,7 +4226,7 @@ def main(argv=None) -> int:
 
         if args.command in ("all", "stats", "charts", "report"):
             read_only = args.command in ("charts", "report")
-            con = duckdb.connect(args.db, read_only=read_only)
+            con = _TimedConnection(duckdb.connect(args.db, read_only=read_only))
             try:
                 stats_df = None
                 data = None
@@ -4215,16 +4239,18 @@ def main(argv=None) -> int:
 
                 wants_highlights = (
                     args.command in ("all", "charts")
-                    and args.highlight_anomalies
+                    and (args.highlight_anomalies or args.anomaly_only)
                 )
                 needs_data = args.command in ("all", "report")
                 if needs_data or wants_highlights:
-                    data = _collect_report_data(
-                        con, args.granularity, args.include_sub_samples,
-                        args.sample_rows, stats_df=stats_df,
-                        jmx_path=jmx_path,
-                    )
-                    findings = _detect_findings(data)
+                    with _timed("Data collection (DuckDB)"):
+                        data = _collect_report_data(
+                            con, args.granularity, args.include_sub_samples,
+                            args.sample_rows, stats_df=stats_df,
+                            jmx_path=jmx_path,
+                        )
+                    with _timed("Anomaly detection"):
+                        findings = _detect_findings(data)
 
                 if args.command in ("all", "charts"):
                     print("\n===== CHARTS =====")
@@ -4239,7 +4265,7 @@ def main(argv=None) -> int:
                     generate_charts(
                         con, args.out_dir, args.granularity,
                         args.include_sub_samples, highlights=highlights,
-                        pyod=args.pyod and args.highlight_anomalies,
+                        anomaly_only=args.anomaly_only,
                     )
 
                 if args.command in ("all", "report"):
@@ -4254,6 +4280,8 @@ def main(argv=None) -> int:
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
+    finally:
+        _print_timings(time.perf_counter() - command_start)
     return 0
 
 

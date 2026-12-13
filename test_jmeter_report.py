@@ -65,9 +65,11 @@ Or through the tool's compatibility command:
 #   test_report_includes_jmx_configuration
 #   test_jmx_auto_detection_and_malformed
 #
-# PyOD chart detector (2)
-#   test_pyod_flags_spike
-#   test_pyod_red_dots_on_chart
+# DuckDB red dots (1)
+#   test_duckdb_findings_draw_red_dots
+#
+# Anomaly-only charts (1)
+#   test_anomaly_only_skips_charts_without_findings
 #
 # Total: 42 cases
 # Runner
@@ -740,38 +742,32 @@ class JmeterReportTests(unittest.TestCase):
         config = jr.parse_jmx(bad)
         self.assertIsNotNone(config.error)
 
-    def test_pyod_flags_spike(self):
-        if not jr.PYOD_AVAILABLE:
-            self.skipTest("PyOD is not installed")
-        values = np.array([100.0] * 12 + [3000.0] + [100.0] * 7)
-        indices = jr._pyod_anomaly_indices(jr._pyod_features(values))
-        self.assertIn(12, indices.tolist())
-
-    def test_pyod_red_dots_on_chart(self):
+    def test_duckdb_findings_draw_red_dots(self):
         try:
             from PIL import Image
         except ImportError:
             self.skipTest("Pillow is not installed")
-        if not jr.PYOD_AVAILABLE:
-            self.skipTest("PyOD is not installed")
         self._spike_dataset()
         con = duckdb.connect(str(self.db), read_only=True)
-        pyod_dir = self.dir / "pyod"
-        plain_dir = self.dir / "plain_pyod"
-        pyod_dir.mkdir()
+        marked_dir = self.dir / "marked"
+        plain_dir = self.dir / "plain_marked"
+        marked_dir.mkdir()
         plain_dir.mkdir()
-        previous = jr._PYOD_ENABLED
         try:
-            jr._PYOD_ENABLED = True
-            jr.chart_response_time_over_time(
-                con, pyod_dir, 60_000, "jmeter_transactions"
+            data = jr._collect_report_data(con, 60_000, False, 0)
+            findings = jr._detect_findings(data)
+            highlights = jr.build_highlights(findings).get(
+                "Response Time Over Time", []
             )
-            jr._PYOD_ENABLED = False
             jr.chart_response_time_over_time(
-                con, plain_dir, 60_000, "jmeter_transactions"
+                con, marked_dir, 60_000, "jmeter_transactions",
+                highlights=highlights,
+            )
+            jr.chart_response_time_over_time(
+                con, plain_dir, 60_000, "jmeter_transactions",
+                highlights=None,
             )
         finally:
-            jr._PYOD_ENABLED = previous
             con.close()
 
         target = np.array([255, 0, 0], dtype=np.int32)
@@ -784,11 +780,30 @@ class JmeterReportTests(unittest.TestCase):
             return int(((delta * delta).sum(axis=2) <= 20 ** 2).sum())
 
         self.assertGreater(
-            count(pyod_dir / "response_time_over_time.png"), 50
+            count(marked_dir / "response_time_over_time.png"), 50
         )
         self.assertLess(
             count(plain_dir / "response_time_over_time.png"), 10
         )
+
+    def test_anomaly_only_skips_charts_without_findings(self):
+        self._spike_dataset()
+        con = duckdb.connect(str(self.db), read_only=True)
+        out = self.dir / "anomaly_only"
+        try:
+            data = jr._collect_report_data(con, 60_000, False, 0)
+            findings = jr._detect_findings(data)
+            produced = jr.generate_charts(
+                con, out, 60_000, False,
+                highlights=jr.build_highlights(findings),
+                anomaly_only=True,
+            )
+        finally:
+            con.close()
+        names = {Path(path).name for path in produced}
+        self.assertTrue(names)
+        self.assertIn("response_time_over_time.png", names)
+        self.assertNotIn("hits_per_second.png", names)
 
     def test_statistics_frame_is_read_only(self):
         columns = ["timeStamp", "elapsed", "label", "responseCode", "success"]
